@@ -500,7 +500,11 @@ tr.prow:hover{background:rgba(139,109,255,.06)}
 <script>
 if(typeof DATA==='undefined'||!Array.isArray(DATA)||!DATA.length){['viewnav','viewMain','viewMap','viewSim','viewUpload'].forEach(id=>{var el=document.getElementById(id);if(el)el.style.display='none';});var de=document.getElementById('dataErr');if(de)de.style.display='';throw new Error('data unavailable');}
 
-const DEFAULTS = { fx: 12000, chk: 14, uk: 320 };
+/* ---- затраты по месяцам: COSTS.from['ГГГГ-ММ'] (data.json) действует с этого месяца и дальше; раньше - Справочник + УК $320 на ПВЗ ---- */
+const COSTSET=(typeof COSTS!=='undefined'&&COSTS&&COSTS.from)?COSTS.from:{}, UK_BASE=320;
+const costSet=key=>{ let r=null; if(key) Object.keys(COSTSET).sort().forEach(k=>{ if(k<=key) r=COSTSET[k]; }); return r; };   // набор затрат месяца key (null = Справочник)
+const UK_NOW=(()=>{ const c=costSet((typeof COMM!=='undefined'&&COMM&&COMM.asOf)?COMM.asOf.slice(0,7):null); return c&&c.uk!=null?Math.round(c.uk/12000):UK_BASE; })();   // УК $/ПВЗ сейчас - исходное положение ползунка Финмодели
+const DEFAULTS = { fx: 12000, chk: 14, uk: UK_NOW };
 const S={fx:DEFAULTS.fx,chk:DEFAULTS.chk,uk:DEFAULTS.uk,boost:1,flat:null,scen:'guar',seg:'all',metric:'be',cur:'usd',view:'main',histMetric:'orders',histGran:'week',sortKey:'revW3',sortDir:-1,q:'',costSortKey:null,costSortDir:-1,ovSortKey:'o',ovSortDir:-1,ovq:'',gran:'week',monthKey:null,weekIdx:null};
 /* эталон: run-rate = последняя полная неделя; недели/дни задаются данными или дефолтом */
 DATA.forEach(d=>{if(d.runRate==null)d.runRate=d.w3;});
@@ -523,10 +527,14 @@ const money=v=>{ // v всегда в сумах; показывает в выб
   const a=Math.abs(v);return (a>=1e6?mln(v):fmt(v))+' сум';
 };
 
+const ukOf=key=>{ const c=costSet(key); return S.uk!==DEFAULTS.uk?S.uk*S.fx:(c&&c.uk!=null?c.uk:UK_BASE*S.fx); };   // УК на ПВЗ в месяц, сум; сдвинутый ползунок действует на все месяцы
+const salPlan=(d,key)=>{ const c=costSet(key); return c&&c.sal&&c.sal[d.code]!=null?c.sal[d.code]:d.salarySum; };
+const miscOf=(d,key)=>{ const c=costSet(key); return c&&c.misc&&c.misc[d.code]!=null?c.misc[d.code]:(d.miscSum||0); };
+const costAt=(d,key)=>d.rentSum+salPlan(d,key)+miscOf(d,key)+ukOf(key);   // все затраты ПВЗ в месяце key, сум
 function compute(d, ordersOverride){   // ТОЛЬКО для «Обзора» (факт/модель). Симулятор Финмодели (рост/цель/сценарий) живёт в simOf и СЮДА не протекает.
   const orders = (ordersOverride!=null) ? ordersOverride : d.runRate;   // заказы выбранного периода, иначе run-rate; без ×рост/цели Финмодели
   const margin = S.chk * d.comm;                    // маржа с заказа, $ (для «Маржа с заказа» и GMV)
-  const cost = d.rentSum + d.salarySum + (d.miscSum||0) + S.uk*S.fx;  // затраты/мес, сум (аренда+ЗП+разное фикс.; УК в $)
+  const cost = costAt(d,ovMonthKey());  // затраты/мес, сум - по набору показываемого месяца
   const be = cost / Math.max(cpoOf(d),1) / monLen();      // безубыток зак/день на ФАКТИЧЕСКОЙ комиссии (= beReal) — согласовано с «Безубыток/Здоровье» Обзора
   const rev = orders * S.chk * S.fx;                // оборот (GMV)/день, сум (единый чек $14)
   const commRev = orders * cpoOf(d) * monLen();     // комиссия/мес, сум = заказы/день × ФАКТИЧЕСКАЯ комиссия за заказ (cpoOf) × дней в месяце — та же база, что и безубыток
@@ -545,7 +553,7 @@ function activeDaysOf(code, key){ const d=DATA.find(x=>x.code===code), dim=daysI
   if(isNaN(st)||st<=mStart) return dim; if(st>mEnd) return 0; return dim - st.getDate() + 1; }
 function factOf(d){ if(!hasFact) return null; const m=factMonths[FACT.latest]; if(!m||m.income[d.code]==null) return null;
   const inc=m.income[d.code], dim=daysInMonthKey(FACT.latest);
-  const cost=(d.rentSum+d.salarySum+(d.miscSum||0)+S.uk*S.fx)*(activeDaysOf(d.code,FACT.latest)/dim);
+  const cost=costAt(d,FACT.latest)*(activeDaysOf(d.code,FACT.latest)/dim);
   return {income:inc,cost:cost,pnl:inc-cost}; }
 const useFact = ()=> hasFact && S.boost===1 && S.flat==null;   // факт по умолчанию; при симуляции — модель
 /* ---- доп. комиссия: продажа сопутствующих услуг в ПВЗ (карты, микрозаймы). Считается ПО СЕТИ:
@@ -571,14 +579,14 @@ const slotOrd     = (code,s)=>{ if(typeof s==='string'){ const r=monS(code,s); r
 const slotRevDay  = (code,s)=>{ if(typeof s==='string'){ const r=monS(code,s); return r&&r.days?r.rev/r.days:0; } const p=WK.pvz[code]; return p?(p.rev[s]||0):0; };   // оборот/день ПВЗ
 const slotPvzDays = (code,s)=>{ if(typeof s==='string'){ const r=monS(code,s); return r?(r.days||0):0; } return pvzDays(code,s); };   // дни ПВЗ в слоте
 const slotDays    = (s)=>{ if(typeof s==='string'){ return (MON.days&&MON.days[s])||0; } return wdays(s); };   // всего дней в слоте (сеть)
-const beOf = d => (d.rentSum+d.salarySum+(d.miscSum||0)+S.uk*S.fx)/S.fx/(S.chk*d.comm)/30;   // безубыток зак/день (модель)
+const beOf = (d,key) => costAt(d,key)/S.fx/(S.chk*d.comm)/30;   // безубыток зак/день (модель)
 const NM_YEAR = hasFact ? +FACT.latest.split('-')[0] : 2026;
 
 /* ---------- самоокупаемость: фактическая комиссия Uzum vs затраты (блок COMM) ---------- */
 const hasComm=(typeof COMM!=='undefined')&&COMM&&COMM.pvz&&COMM.months&&COMM.months.length;
 const commMonthName=(key,short)=>{const n=MONTH_RU2[+String(key).split('-')[1]]||key;return short?n.slice(0,3):n;};
 const commOf=(code,m)=>(hasComm&&COMM.pvz[code]&&COMM.pvz[code].comm[m]!=null)?COMM.pvz[code].comm[m]:0;
-const costOf=d=>d.rentSum+d.salarySum+(d.miscSum||0)+S.uk*S.fx;   // затраты/мес, сум — как в compute()/beOf
+const costOf=(d,key)=>costAt(d,key||ovMonthKey());   // затраты/мес, сум; без ключа - показываемый месяц
 const cpoTrail=d=>(typeof hasComm!=='undefined'&&hasComm&&COMM.pvz[d.code]&&COMM.pvz[d.code].cpo)?COMM.pvz[d.code].cpo:(S.chk*d.comm*S.fx);  // комиссия за ЗАКАЗ (сум): трейлинг-28 дней от Uzum, фолбэк — модель chk×comm
 const ovMonthKey=()=>{ try{ return S.gran==='month' ? S.monthKey : ((weekMonth(S.weekIdx)||{}).key||null); }catch(e){ return null; } };   // какой КАЛЕНДАРНЫЙ месяц показывает Обзор
 const cpoAt=(code,key)=>{ if(typeof hasComm==='undefined'||!hasComm||!key) return null;   // фактическая комиссия за заказ ИМЕННО этого месяца (нужно ≥7 дней данных, иначе шумно)
@@ -600,7 +608,7 @@ const runRate=(comm,sm)=>sm.curDay>0?comm/sm.curDay*sm.dim:comm;   // непол
 const RR_MIN_DAYS=7;   // столько закрытых дней нужно, чтобы run-rate текущего месяца был осмысленным
 const rrReady=sm=>!!sm&&sm.curDay>=RR_MIN_DAYS;   // 1-2 дня в начале месяца растягиваются ×30 и дают дикий скачок (01.09: один сильный день → «покрытие 58%» вместо августовских 46%). Тот же порог, что у темпа в commGrowthMonthly
 const covMonthKey=sm=>rrReady(sm)?sm.cur:sm.prev;   // пока месяц «сырой» — показываем ФАКТ прошлого полного месяца, а не экстраполяцию
-function netCommCost(m){let comm=0,cost=0;rows().forEach(d=>{comm+=commOf(d.code,m);cost+=costOf(d);});return {comm,cost};}   // сеть за месяц (учитывает фильтр сегмента)
+function netCommCost(m){let comm=0,cost=0;rows().forEach(d=>{comm+=commOf(d.code,m);cost+=costOf(d,m);});return {comm,cost};}   // сеть за месяц (учитывает фильтр сегмента)
 /* ---------- сводка под меню: короткий текст-вывод, редактируется вручную при /sync (ключ SUMMARY в data.json) ---------- */
 function renderSummary(){
   const el=document.getElementById('netSum'); if(!el) return;
@@ -626,9 +634,9 @@ function renderSelfSuff(){
 }
 function selfSuffBlock(d){   // блок в карточке точки (drawer)
   if(!hasComm||!COMM.pvz[d.code])return '';
-  const sm=selfMonths(), cost=costOf(d);
+  const sm=selfMonths(), cost=costOf(d,sm.prev), costCur=costOf(d,sm.cur);
   const cPrev=commOf(d.code,sm.prev), covPrev=cost?cPrev/cost:0;
-  const covCur=cost?runRate(commOf(d.code,sm.cur),sm)/cost:0, pct=v=>Math.round(v*100);
+  const covCur=costCur?runRate(commOf(d.code,sm.cur),sm)/costCur:0, pct=v=>Math.round(v*100);
   const ramp=sm.months.map(m=>`${commMonthName(m,true)} ${(commOf(d.code,m)/1e6).toLocaleString('ru-RU',{maximumFractionDigits:1})}`).join(' ▸ ')+'М';
   const toBE=Math.max(0,100-pct(covPrev));
   return DRW.grp('Самоокупаемость (факт Uzum)')+
@@ -647,6 +655,7 @@ let monthList = buildMonthList();
 if(S.monthKey==null){ const good=monthList.filter(m=>(hasMON?(MON.days[m.key]||0):7)>=7); S.monthKey=(good.length?good[good.length-1]:(monthList[monthList.length-1]||{})).key||null; }   // дефолт — свежайший месяц с ≥7 дней (только-что-начавшийся не берём, но он выбираем)
 if(S.weekIdx==null) S.weekIdx = WK.weeks.length?WK.weeks.length-1:0;   // по умолчанию — самая свежая (текущая) неделя
 const weekMonthKey = i => wkYear(i)+'-'+String(wkStartMonth(i)).padStart(2,'0');   // неделя → её календарный месяц (по началу недели) — для недельного режима/истории
+const slotKey = s => typeof s==='string' ? s : weekMonthKey(s);   // месяц слота - чтобы взять затраты этого месяца
 const weekMonth = i => monthList.find(m=>m.key===weekMonthKey(i)) || {key:weekMonthKey(i),mn:wkStartMonth(i),label:(MONTH_RU2[wkStartMonth(i)]||'?')+' '+wkYear(i),hasFact:!!factMonths[weekMonthKey(i)]};
 const monthDaysOf = m => m ? (hasMON ? ((MON.days&&MON.days[m.key])||0) : 0) : 0;
 const wkEndMonth = i => { const e=String(WK.weeks[i]).split('–')[1]; return e?(+e.split('.')[1]||wkStartMonth(i)):wkStartMonth(i); };   // месяц КОНЦА недели (из подписи «29.06–05.07» → 07)
@@ -671,12 +680,13 @@ function periodFin(d, idxs, mode, monthDays, factKey){   // {income,cost,pnl} П
   if(mode==='fact'||mode==='fact-alloc'){ const fm=factKey&&factMonths[factKey]; if(!fm||fm.income[d.code]==null) return {income:0,cost:0,pnl:0};
     const sh= mode==='fact-alloc' ? slotDays(idxs[0])/(monthDays||1) : 1;
     const sal=salFact(d.code,factKey);                                               // зарплата: факт (как выплачено), иначе оценка из Справочника
-    const monthCost=d.rentSum+(d.miscSum||0)+S.uk*S.fx+(sal!=null?sal:d.salarySum);   // закрытый месяц (вариант B): ПОЛНЫЕ аренда/УК/разное + зарплата-факт, без прорейчивания по дням
+    const monthCost=d.rentSum+miscOf(d,factKey)+ukOf(factKey)+(sal!=null?sal:salPlan(d,factKey));   // закрытый месяц (вариант B): ПОЛНЫЕ аренда/УК/разное + зарплата-факт, без прорейчивания по дням
     const income=fm.income[d.code]*sh, cost=monthCost*sh; return {income,cost,pnl:income-cost}; }
   const dd=idxs.reduce((a,s)=>a+slotPvzDays(d.code,s),0)||1;   // заказы/день за ВЫБРАННЫЙ период (как «Зак/д»/«Здоровье»), а не run-rate
   const ordP=idxs.reduce((a,s)=>a+(slotOrd(d.code,s)*slotPvzDays(d.code,s)),0)/dd;
   const c=compute(d,ordP), D=idxs.reduce((a,s)=>a+slotDays(s),0)/monLen();   // доля месяца по РЕАЛЬНОМУ числу дней (было /30)
-  return {income:c.reward*D, cost:c.cost*D, pnl:c.pnl*D};  // модель: доход=max(гарантия; комиссия×заказы периода), прорейчено по дням
+  const cost=costAt(d,slotKey(idxs[0]));   // затраты месяца самой недели/месяца, а не выбранного в шапке
+  return {income:c.reward*D, cost:cost*D, pnl:(c.reward-cost)*D};  // модель: доход=max(гарантия; комиссия×заказы периода), прорейчено по дням
 }
 function netStats(idxs, mode, monthDays, factKey){
   const r=rows(), n=r.length||1, tot=idxs.reduce((a,s)=>a+slotDays(s),0)||1;
@@ -1093,27 +1103,28 @@ function renderHistory(){
 }
 function renderCosts(){
   const mkey = S.gran==='month' ? S.monthKey : ((weekMonth(S.weekIdx)||{}).key||null);   // месяц выбранного периода
-  const salOf = d => { const s=mkey?salFact(d.code,mkey):null; return s!=null?s:d.salarySum; };   // ЗП: факт выплат за месяц, иначе оценка Справочника
+  const cs = costSet(mkey);   // с какого-то месяца действует свой набор затрат (COSTS), раньше - Справочник
+  const salOf = d => { const s=mkey?salFact(d.code,mkey):null; return s!=null?s:salPlan(d,mkey); };   // ЗП: факт выплат за месяц, иначе план месяца
   const anyFact = !!(mkey && DATA.some(d=>salFact(d.code,mkey)!=null));
   const ccols=[
     {k:'aka',t:'Точка',lft:1,v:d=>d.aka},
     {k:'rent',t:'Аренда',v:d=>d.rentSum},
     {k:'sal',t:'ЗП',v:d=>salOf(d)},
     {k:'opex',t:'OPEX',v:d=>d.rentSum+salOf(d)},
-    {k:'uk',t:'УК',v:d=>S.uk*S.fx},
-    {k:'tax',t:'Налоги',tt:'план: налог на ЗП 33,4% + налог с оборота 4% (Справочник, «Разное»)',v:d=>d.miscSum||0},
-    {k:'tot',t:'Итого/мес',v:d=>d.rentSum+salOf(d)+S.uk*S.fx+(d.miscSum||0)},
+    {k:'uk',t:'УК',v:d=>ukOf(mkey)},
+    {k:'tax',t:cs?'Налоги и прочее':'Налоги',tt:cs&&cs.miscNote?cs.miscNote:'план: налог на ЗП 33,4% + налог с оборота 4% (Справочник, «Разное»)',v:d=>miscOf(d,mkey)},
+    {k:'tot',t:'Итого/мес',v:d=>d.rentSum+salOf(d)+ukOf(mkey)+miscOf(d,mkey)},
   ];
   let arr=DATA.slice();
   if(S.costSortKey){const c=ccols.find(x=>x.k===S.costSortKey);
     if(c)arr.sort((a,b)=>{const x=c.v(a),y=c.v(b);return typeof x==='string'?S.costSortDir*x.localeCompare(y):S.costSortDir*(x-y);});}
   let h='<thead><tr>'+ccols.map(c=>`<th class="${c.lft?'lft':''} ${S.costSortKey===c.k?'sorted':''}" data-csk="${c.k}"${c.tt?` title="${c.tt}"`:''}>${c.t}${S.costSortKey===c.k?(S.costSortDir<0?' ▾':' ▴'):''}</th>`).join('')+'</tr></thead><tbody>';
   let sr=0,ss=0,su=0,sm=0,se=0;
-  arr.forEach(d=>{const sal=salOf(d), opex=d.rentSum+sal, ukm=S.uk*S.fx, misc=d.miscSum||0, tot=opex+ukm+misc;
-    sr+=d.rentSum;ss+=sal;su+=ukm;sm+=misc;se+=d.salarySum;
-    const isF=!!(mkey&&salFact(d.code,mkey)!=null), dS=sal-d.salarySum, ok=dS<=0;   // дельта = факт − план (Справочник); ≤0 = сэкономили
+  arr.forEach(d=>{const sal=salOf(d), opex=d.rentSum+sal, plan=salPlan(d,mkey), ukm=ukOf(mkey), misc=miscOf(d,mkey), tot=opex+ukm+misc;
+    sr+=d.rentSum;ss+=sal;su+=ukm;sm+=misc;se+=plan;
+    const isF=!!(mkey&&salFact(d.code,mkey)!=null), dS=sal-plan, ok=dS<=0;   // дельта = факт − план (Справочник); ≤0 = сэкономили
     const salTd = isF
-      ? `<span class="mono" style="color:var(--mint)" title="факт выплат · план (Справочник): ${money(d.salarySum)}">${money(sal)}</span>`
+      ? `<span class="mono" style="color:var(--mint)" title="факт выплат · план: ${money(plan)}">${money(sal)}</span>`
         +`<div class="mono" style="font-size:10.5px;margin-top:2px;color:${ok?'var(--mint)':'var(--coral)'}">${ok?'−':'+'}${money(Math.abs(dS))} к плану</div>`
       : `<span class="mono">${money(sal)}</span>`;
     h+=`<tr><td><b>${d.aka}</b><div style="color:var(--faint);font-size:11px">${d.city}</div></td>`+
@@ -1134,7 +1145,7 @@ function renderCosts(){
   const ch=document.getElementById('costHint');
   if(ch) ch.innerHTML = anyFact
     ? `OPEX = аренда + ЗП. <b style="color:var(--mint)">ЗП — факт выплат (${(monthList.find(m=>m.key===mkey)||{}).label||mkey})</b>; аренда/УК/налоги — план. В выбранной валюте.`
-    : 'OPEX = аренда + ЗП (оценка Справочника). Плюс УК и налоги (на ЗП и с оборота). В выбранной валюте.';
+    : (cs&&cs.note ? 'OPEX = аренда + ЗП. '+cs.note+' В выбранной валюте.' : 'OPEX = аренда + ЗП (оценка Справочника). Плюс УК и налоги (на ЗП и с оборота). В выбранной валюте.');
 }
 
 /* ---------- карта сети ---------- */
@@ -1197,11 +1208,11 @@ function simOf(d){
   // база — самый свежий месяц (run-rate). Есть факт Сатори за него → ×1 = факт; нет (текущий месяц) → доход по модели.
   const m=simBaseMonth(), key=m?m.key:null, fm=key&&factMonths[key];
   const base=baseOrders(d), orders=(S.flat!=null)?S.flat:base*S.boost;
-  const cm=d.rentSum+d.salarySum+(d.miscSum||0)+S.uk*S.fx;
-  const be=beOf(d), rev=orders*S.chk*S.fx;                            // безубыток — полные мес. затраты (как в «Обзоре»)
+  const cm=costAt(d,key);
+  const be=beOf(d,key), rev=orders*S.chk*S.fx;                            // безубыток — полные мес. затраты (как в «Обзоре»)
   if(fm){                                                             // свежий месяц С фактом → как факт
     const DIM=daysInMonthKey(key), sal=salFact(d.code,key);
-    const cost=d.rentSum+(d.miscSum||0)+S.uk*S.fx+(sal!=null?sal:d.salarySum);   // вариант B: полные аренда/УК/разное + зарплата-факт
+    const cost=d.rentSum+miscOf(d,key)+ukOf(key)+(sal!=null?sal:salPlan(d,key));   // вариант B: полные аренда/УК/разное + зарплата-факт
     const factInc=(fm.income[d.code]||0), commRev=d.comm*orders*S.chk*S.fx*DIM;
     const reward=S.scen==='guar'?Math.max(factInc,commRev):commRev;  // ×1: factInc (комиссия<гарантии) ⇒ = факт
     return {orders,margin:S.chk*d.comm,be,rev,commRev,cost,reward,pnl:reward-cost,health:be>0?orders/be:0,gap:orders-be};
@@ -1318,7 +1329,7 @@ function renderForecast(){
   const sm=(typeof hasComm!=='undefined'&&hasComm)?selfMonths():null;
   let covNow=null, ready=0, perCov=[];
   if(sm){ let comm=0,cost=0; const mk=covMonthKey(sm), rr=rrReady(sm);
-    DATA.forEach(d=>{ const raw=commOf(d.code,mk), c=rr?runRate(raw,sm):raw, k=costOf(d), cov=k?c/k:0; comm+=c; cost+=k; perCov.push(cov); if(cov>=1) ready++; });
+    DATA.forEach(d=>{ const raw=commOf(d.code,mk), c=rr?runRate(raw,sm):raw, k=costOf(d,mk), cov=k?c/k:0; comm+=c; cost+=k; perCov.push(cov); if(cov>=1) ready++; });
     covNow=cost?comm/cost:null; }
   // гарантия: РЕАЛЬНЫЕ даты из бота (guarEnds), фолбэк — старт+6мес
   const now=Date.now(); let ends=[];
@@ -1395,6 +1406,7 @@ function renderAll(){setLabels();renderSummary();renderKPIs();renderUnit();rende
 const bind=(id,key,disp)=>{const e=document.getElementById(id);e.oninput=()=>{S[key]=parseFloat(e.value);if(key==='boost')S.flat=null;document.getElementById(disp).textContent=
   key==='boost'?'×'+S.boost.toFixed(1):key==='fx'?fmt(S.fx):key==='chk'?'$'+S.chk:'$'+S.uk;renderAll();};};
 bind('boost','boost','boostV');bind('fx','fx','fxV');bind('chk','chk','chkV');bind('uk','uk','ukV');
+document.getElementById('uk').value=DEFAULTS.uk;document.getElementById('ukV').textContent='$'+DEFAULTS.uk;   // исходное положение - УК текущего месяца
 document.querySelectorAll('#scen button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#scen button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
   S.scen=b.dataset.s;
@@ -1473,7 +1485,7 @@ document.getElementById('beBtn').onclick=()=>{
   document.querySelectorAll('#tabs .tab').forEach(x=>x.classList.toggle('on',x.dataset.m==='be'));
   renderAll();
   const mult=B.toFixed(1);
-  let avgBe=0;DATA.forEach(d=>avgBe+=(d.opex_usd+S.uk)/(S.chk*d.comm)/30);avgBe=Math.round(avgBe/DATA.length);
+  let avgBe=0;DATA.forEach(d=>avgBe+=beOf(d,(simBaseMonth()||{}).key));avgBe=Math.round(avgBe/DATA.length);
   toast(B<=1.001
     ? 'Сеть уже безубыточна при текущем потоке (×1)'
     : `Безубыток: <b style="color:var(--mint)">≈${avgBe} заказов/день</b> на каждом ПВЗ — рост ×${mult} (после гарантии, P&L≈0)`);
