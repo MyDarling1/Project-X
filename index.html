@@ -1197,7 +1197,9 @@ function renderNetMap(){
 
 /* ---------- render all ---------- */
 function setLabels(){
-  const span=(WK.weeks&&WK.weeks.length)?(String(WK.weeks[0]).split('–')[0]+'–'+(String(WK.weeks[WK.weeks.length-1]).split('–')[1]||WK.weeks[WK.weeks.length-1])+(hasFact?'.'+FACT.latest.split('-')[0]:'')):'—';
+  let span='—'; const n=(WK.weeks||[]).length-1;   // период данных: до последнего закрытого дня; год - настоящий (неделя на стыке лет кончается уже в следующем)
+  if(n>=0){ const iso=(x,y)=>y+'-'+x.split('.').reverse().join('-'), p=String(WK.weeks[n]).split('–'), y0=wkYear(0), y=wkYear(n), from=iso(p[0],y), to=p[1]?iso(p[1],y+(wkEndMonth(n)<wkStartMonth(n)?1:0)):from, a=(typeof COMM!=='undefined'&&COMM&&COMM.asOf)||'', end=a>=from&&a<=to?a:to;
+    span=String(WK.weeks[0]).split('–')[0]+(+end.slice(0,4)!==y0?'.'+y0:'')+'–'+end.split('-').reverse().join('.'); }
   const sub=document.getElementById('subLab'); if(sub){ const upd=(typeof UPD!=='undefined'&&UPD)?relTime(UPD):''; sub.textContent=`${DATA.length} пунктов выдачи · данные ${span}`+(upd?' · обновлено '+upd:''); }
   const bh=document.getElementById('boostHint'); if(bh) bh.textContent=`Масштабирует текущий поток (${(WK.weeks&&WK.weeks[WK.runIdx])||'тек. неделя'}) по всем точкам.`;
 }
