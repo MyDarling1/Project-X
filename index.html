@@ -364,7 +364,7 @@ tr.prow:hover{background:rgba(139,109,255,.06)}
 
   <div class="card tbl-card" style="margin-bottom:18px">
     <div class="tbl-top">
-      <div><h3 id="ovTblTitle">По точкам</h3><div class="hint" style="margin:0">Факт за выбранный период. P&L = доход − затраты (текущий месяц — модель на гарантии; закрытый — факт Uzum). Доп. комиссия за услуги (карты, займы) приходит общей суммой на сеть — в разбивку по точкам не входит. Клик по строке — карточка; по заголовку — сортировка.</div></div>
+      <div><h3 id="ovTblTitle">По точкам</h3><div class="hint" style="margin:0">Факт за выбранный период. P&L = доход − затраты (текущий месяц — <span id="pnlGuar">модель на гарантии</span>; закрытый — факт Uzum). Доп. комиссия за услуги (карты, займы) приходит общей суммой на сеть — в разбивку по точкам не входит. Клик по строке — карточка; по заголовку — сортировка.</div></div>
       <input class="search" id="ovSearch" placeholder="Поиск точки…">
     </div>
     <div class="tbl-scroll"><table id="ovTbl"></table></div>
@@ -505,7 +505,20 @@ const COSTSET=(typeof COSTS!=='undefined'&&COSTS&&COSTS.from)?COSTS.from:{}, UK_
 const costSet=key=>{ let r=null; if(key) Object.keys(COSTSET).sort().forEach(k=>{ if(k<=key) r=COSTSET[k]; }); return r; };   // набор затрат месяца key (null = Справочник)
 const UK_NOW=(()=>{ const c=costSet((typeof COMM!=='undefined'&&COMM&&COMM.asOf)?COMM.asOf.slice(0,7):null); return c&&c.uk!=null?Math.round(c.uk/12000):UK_BASE; })();   // УК $/ПВЗ сейчас - исходное положение ползунка Финмодели
 const DEFAULTS = { fx: 12000, chk: 14, uk: UK_NOW };
-const S={fx:DEFAULTS.fx,chk:DEFAULTS.chk,uk:DEFAULTS.uk,boost:1,flat:null,scen:'guar',seg:'all',metric:'be',cur:'usd',view:'main',histMetric:'orders',histGran:'week',sortKey:'revW3',sortDir:-1,q:'',costSortKey:null,costSortDir:-1,ovSortKey:'o',ovSortDir:-1,ovq:'',gran:'week',monthKey:null,weekIdx:null};
+/* ---- гарантия Uzum: по последний день включительно доход точки не ниже guarFull, дальше только комиссия.
+       Последний день точки - что позже: срок из бота (COMM.guarEnds, без него старт + 6 мес) или продление GUAR {until, except:[коды]} из data.json ---- */
+const GUAR_EXT=(typeof GUAR!=='undefined'&&GUAR&&GUAR.until)?GUAR:null;
+const isoDay=t=>{ const x=new Date(t); return x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0'); };
+const ruDay=iso=>iso.split('-').reverse().join('.');
+const guarEndOf=d=>{ const p=(typeof COMM!=='undefined'&&COMM&&COMM.pvz&&COMM.pvz[d.code])||{};
+  const own=p.guarEnds||(()=>{ const g=new Date(d.start+'T00:00:00'); g.setMonth(g.getMonth()+6); return isoDay(g); })();
+  const ext=(GUAR_EXT&&!(GUAR_EXT.except||[]).includes(d.code))?GUAR_EXT.until:'';
+  return ext>own?ext:own; };   // 'ГГГГ-ММ-ДД'
+const guarLast=DATA.map(guarEndOf).sort().pop();   // последний день гарантии по сети
+const guarAct=d=>isoDay(Date.now())<=guarEndOf(d); // гарантия точки действует сегодня
+const guarOver=!DATA.some(guarAct);                // гарантия закончилась у всех точек
+const SCEN_DEF=guarOver?'comm':'guar';             // сценарий Финмодели по умолчанию
+const S={fx:DEFAULTS.fx,chk:DEFAULTS.chk,uk:DEFAULTS.uk,boost:1,flat:null,scen:SCEN_DEF,seg:'all',metric:'be',cur:'usd',view:'main',histMetric:'orders',histGran:'week',sortKey:'revW3',sortDir:-1,q:'',costSortKey:null,costSortDir:-1,ovSortKey:'o',ovSortDir:-1,ovq:'',gran:'week',monthKey:null,weekIdx:null};
 /* эталон: run-rate = последняя полная неделя; недели/дни задаются данными или дефолтом */
 DATA.forEach(d=>{if(d.runRate==null)d.runRate=d.w3;});
 if(WK.runIdx==null)WK.runIdx=2;
@@ -531,14 +544,21 @@ const ukOf=key=>{ const c=costSet(key); return S.uk!==DEFAULTS.uk?S.uk*S.fx:(c&&
 const salPlan=(d,key)=>{ const c=costSet(key); return c&&c.sal&&c.sal[d.code]!=null?c.sal[d.code]:d.salarySum; };
 const miscOf=(d,key)=>{ const c=costSet(key); return c&&c.misc&&c.misc[d.code]!=null?c.misc[d.code]:(d.miscSum||0); };
 const costAt=(d,key)=>d.rentSum+salPlan(d,key)+miscOf(d,key)+ukOf(key);   // все затраты ПВЗ в месяце key, сум
-function compute(d, ordersOverride){   // ТОЛЬКО для «Обзора» (факт/модель). Симулятор Финмодели (рост/цель/сценарий) живёт в simOf и СЮДА не протекает.
+const guarShare=(d,s)=>{   // доля дней периода (месяц 'ГГГГ-ММ' или номер недели), на которые действует гарантия точки
+  const month=typeof s==='string', first=month?s+'-01':wkYear(s)+'-'+String(WK.weeks[s]).split('–')[0].split('.').reverse().join('-');
+  const n=(month?monthDaysOf({key:s}):wdays(s))||(month?daysInMonthKey(s):7);
+  const left=(Date.parse(guarEndOf(d))-Date.parse(first))/864e5+1;   // дней от начала периода до конца гарантии включительно
+  return (isNaN(left)||left>=n)?1:Math.max(left,0)/n; };
+const noGuar=s=>DATA.every(d=>guarShare(d,s)===0);   // весь период уже без гарантии
+function compute(d, ordersOverride, guar){   // ТОЛЬКО для «Обзора» (факт/модель). Симулятор Финмодели (рост/цель/сценарий) живёт в simOf и СЮДА не протекает.
   const orders = (ordersOverride!=null) ? ordersOverride : d.runRate;   // заказы выбранного периода, иначе run-rate; без ×рост/цели Финмодели
   const margin = S.chk * d.comm;                    // маржа с заказа, $ (для «Маржа с заказа» и GMV)
   const cost = costAt(d,ovMonthKey());  // затраты/мес, сум - по набору показываемого месяца
   const be = cost / Math.max(cpoOf(d),1) / monLen();      // безубыток зак/день на ФАКТИЧЕСКОЙ комиссии (= beReal) — согласовано с «Безубыток/Здоровье» Обзора
   const rev = orders * S.chk * S.fx;                // оборот (GMV)/день, сум (единый чек $14)
   const commRev = orders * cpoOf(d) * monLen();     // комиссия/мес, сум = заказы/день × ФАКТИЧЕСКАЯ комиссия за заказ (cpoOf) × дней в месяце — та же база, что и безубыток
-  const reward = Math.max(d.guarFull, commRev);     // «Обзор» — всегда сценарий гарантии (не зависит от тумблера Финмодели)
+  const g = guar==null?1:guar;                      // доля дней периода под гарантией (guarShare)
+  const reward = g*Math.max(d.guarFull, commRev)+(1-g)*commRev;     // под гарантией доход не ниже guarFull, после неё только комиссия (не зависит от тумблера Финмодели)
   const pnl = reward - cost;
   return {orders,margin,be,rev,commRev,cost,reward,pnl,health:orders/be,gap:orders-be};
 }
@@ -669,12 +689,12 @@ function currentPeriod(){   // единый выбор периода для в�
       prevSpec: pm?{idxs:[pm.key],mode:pm.hasFact?'fact':'model',md:0,factKey:pm.hasFact?pm.key:null}:null,
       desc: m.hasFact
         ? `${m.label} · доход и P&L — факт Uzum; заказы и оборот — упр. отчётность.`
-        : `${m.label}${opFull?'':' — неполный ('+opDays+' дн.)'} · P&L модельный (факт Uzum — после отчёта Сатори).` };
+        : `${m.label}${opFull?'':' — неполный ('+opDays+' дн.)'} · P&L модельный${noGuar(m.key)?', без гарантии':''} (факт Uzum — после отчёта Сатори).` };
   }
   const i=S.weekIdx, wm=weekMonth(i), pwm=i>0?weekMonth(i-1):null, fa=weekFa(i), pfa=i>0&&weekFa(i-1);
   return {idxs:[i], mode:fa?'fact-alloc':'model', monthDays:monthDaysOf(wm), factKey:fa?wm.key:null, perLabel:'за неделю', label:WK.weeks[i], partial:wdays(i)<7, opDays:wdays(i),
     prevSpec: i>0?{idxs:[i-1],mode:pfa?'fact-alloc':'model',md:monthDaysOf(pwm),factKey:pfa?pwm.key:null}:null,
-    desc:`Неделя ${WK.weeks[i]}${wdays(i)<7?' (неполная, '+wdays(i)+' дн.)':''} · `+(fa?`P&L — доля факта Uzum (${wm.label}) по дням.`:`P&L модельный${(wm&&wm.hasFact)?' — неделя частично в месяце без отчёта Сатори':''}.`) };
+    desc:`Неделя ${WK.weeks[i]}${wdays(i)<7?' (неполная, '+wdays(i)+' дн.)':''} · `+(fa?`P&L — доля факта Uzum (${wm.label}) по дням.`:`P&L модельный${noGuar(i)?', без гарантии':''}${(wm&&wm.hasFact)?' — неделя частично в месяце без отчёта Сатори':''}.`) };
 }
 function periodFin(d, idxs, mode, monthDays, factKey){   // {income,cost,pnl} ПВЗ за период
   if(mode==='fact'||mode==='fact-alloc'){ const fm=factKey&&factMonths[factKey]; if(!fm||fm.income[d.code]==null) return {income:0,cost:0,pnl:0};
@@ -684,9 +704,9 @@ function periodFin(d, idxs, mode, monthDays, factKey){   // {income,cost,pnl} П
     const income=fm.income[d.code]*sh, cost=monthCost*sh; return {income,cost,pnl:income-cost}; }
   const dd=idxs.reduce((a,s)=>a+slotPvzDays(d.code,s),0)||1;   // заказы/день за ВЫБРАННЫЙ период (как «Зак/д»/«Здоровье»), а не run-rate
   const ordP=idxs.reduce((a,s)=>a+(slotOrd(d.code,s)*slotPvzDays(d.code,s)),0)/dd;
-  const c=compute(d,ordP), D=idxs.reduce((a,s)=>a+slotDays(s),0)/monLen();   // доля месяца по РЕАЛЬНОМУ числу дней (было /30)
+  const c=compute(d,ordP,guarShare(d,idxs[0])), D=idxs.reduce((a,s)=>a+slotDays(s),0)/monLen();   // доля месяца по РЕАЛЬНОМУ числу дней (было /30)
   const cost=costAt(d,slotKey(idxs[0]));   // затраты месяца самой недели/месяца, а не выбранного в шапке
-  return {income:c.reward*D, cost:cost*D, pnl:(c.reward-cost)*D};  // модель: доход=max(гарантия; комиссия×заказы периода), прорейчено по дням
+  return {income:c.reward*D, cost:cost*D, pnl:(c.reward-cost)*D};  // модель: доход=max(гарантия; комиссия×заказы периода), после конца гарантии только комиссия; прорейчено по дням
 }
 function netStats(idxs, mode, monthDays, factKey){
   const r=rows(), n=r.length||1, tot=idxs.reduce((a,s)=>a+slotDays(s),0)||1;
@@ -877,9 +897,8 @@ const DRW=(()=>{
     return `<span class="health"><i style="width:${hp/1.4*100}%;background:${hc}"></i><span class="mark" style="left:${1/1.4*100}%"></span></span> <span class="mono" style="color:${hc}">${Math.round(h*100)}%</span>`;};
   const contract=d=>{   // секция «Договор» — одинакова в обеих карточках
     const startD=new Date(d.start);
-    const guarEnd=(typeof COMM!=='undefined'&&COMM&&COMM.pvz[d.code]&&COMM.pvz[d.code].guarEnds)?new Date(COMM.pvz[d.code].guarEnds+'T00:00:00'):(()=>{const g=new Date(d.start);g.setMonth(g.getMonth()+6);return g;})();
-    const ageWk=Math.max(0,Math.round((Date.now()-startD)/6048e5)), gAct=guarEnd>new Date();
-    const guarVal='<span style="color:'+(gAct?'var(--mint)':'var(--dim)')+'">'+(gAct?'активна до ':'истекла ')+guarEnd.toLocaleDateString('ru-RU')+'</span>';
+    const ageWk=Math.max(0,Math.round((Date.now()-startD)/6048e5)), gEnd=guarEndOf(d), gAct=guarAct(d);
+    const guarVal='<span style="color:'+(gAct?'var(--mint)':'var(--dim)')+'">'+(gAct?'активна до ':'истекла ')+ruDay(gEnd)+'</span>';
     return grp('Договор')+row('Старт',startD.toLocaleDateString('ru-RU'))+row('Возраст',ageWk+' нед.')+row('Гарантия',guarVal);};
   const open=o=>{   // o = {d, hint, spark, body, foot}
     document.getElementById('drawer').innerHTML=
@@ -909,7 +928,7 @@ function openDrawer(code){   // карточка симулятора (Финм�
   const fcY=padT+h-d.fcMonth1/mx*h;
   spark+=`<line x1="0" y1="${fcY}" x2="${4*(bw+gap)-gap}" y2="${fcY}" stroke="var(--coral)" stroke-width="2" stroke-dasharray="4 3"/></svg>`;
   const {row,grp,healthBar,contract}=DRW;
-  const rewLbl=c.reward<=d.guarFull?'гарантия':'комиссия';
+  const rewLbl=(c.reward>c.commRev&&c.commRev<d.guarFull)?'гарантия':'комиссия';
   const body=
     grp('Операция · прогноз')+
     row('Факт зак/день'+(S.boost!==1?' ×'+S.boost.toFixed(1):''),fmt1(c.orders))+
@@ -951,9 +970,9 @@ function renderPointsFact(){
   r.sort((a,b)=>{let x=gv(a),y=gv(b); return typeof x==='string'?S.ovSortDir*x.localeCompare(y):S.ovSortDir*(x-y);});
   const C=[{k:'aka',t:'Точка',lft:1},{k:'seg',t:'Сег'},{k:'o',t:'Зак/д'},
     {k:'be',t:'Безубыток',tip:'Сколько заказов в день нужно, чтобы точка окупалась своей комиссией — без гарантии. Uzum платит 5–6% с заказа, но не больше 36 000 сум за заказ, поэтому на дорогих заказах процент ниже.'},
-    {k:'health',t:'Здоровье',tip:'Насколько комиссия точки уже покрывает её расходы. 100% — точка окупается сама; пока меньше — разницу первые ~6 месяцев закрывает гарантия Uzum.'},
+    {k:'health',t:'Здоровье',tip:'Насколько комиссия точки уже покрывает её расходы. 100% — точка окупается сама; '+(guarOver?'меньше — точка в минусе. До '+ruDay(guarLast)+' разницу закрывала гарантия Uzum.':'пока меньше — разницу закрывает гарантия Uzum.')},
     {k:'rev',t:'Оборот/нед'},
-    {k:'income',t:'Доход',tip:'Сколько точка получает от Uzum за период: её комиссия, но не меньше гарантированного минимума (гарантия действует первые ~6 месяцев).'},
+    {k:'income',t:'Доход',tip:'Сколько точка получает от Uzum за период: её комиссия, но не меньше гарантированного минимума (гарантия '+(guarOver?'действовала':'действует')+' до '+ruDay(guarLast)+').'},
     {k:'pnl',t:'P&L',tip:'Прибыль точки за период: доход за вычетом всех расходов.'},
     {k:'trend',t:'тренд',ns:1}];
   let h='<thead><tr>'+C.map(c=>`<th class="${c.lft?'lft':''} ${S.ovSortKey===c.k?'sorted':''}"${c.ns?'':` data-k="${c.k}"`}${c.tip?` data-tip="${c.tip}"`:''}>${c.t}${S.ovSortKey===c.k?(S.ovSortDir<0?' ▾':' ▴'):''}</th>`).join('')+'</tr></thead><tbody>';
@@ -1211,17 +1230,18 @@ function simOf(d){
   const m=simBaseMonth(), key=m?m.key:null, fm=key&&factMonths[key];
   const base=baseOrders(d), orders=(S.flat!=null)?S.flat:base*S.boost;
   const cm=costAt(d,key);
+  const gOn=S.scen==='guar'&&(guarOver||guarAct(d));                      // «На гарантии»: точки, у которых она действует; если закончилась у всех - «как было бы с ней»
   const be=beOf(d,key), rev=orders*S.chk*S.fx;                            // безубыток — полные мес. затраты (как в «Обзоре»)
   if(fm){                                                             // свежий месяц С фактом → как факт
     const DIM=daysInMonthKey(key), sal=salFact(d.code,key);
     const cost=d.rentSum+miscOf(d,key)+ukOf(key)+(sal!=null?sal:salPlan(d,key));   // вариант B: полные аренда/УК/разное + зарплата-факт
     const factInc=(fm.income[d.code]||0), commRev=d.comm*orders*S.chk*S.fx*DIM;
-    const reward=S.scen==='guar'?Math.max(factInc,commRev):commRev;  // ×1: factInc (комиссия<гарантии) ⇒ = факт
+    const reward=gOn?Math.max(factInc,commRev):commRev;  // ×1: factInc (комиссия<гарантии) ⇒ = факт
     return {orders,margin:S.chk*d.comm,be,rev,commRev,cost,reward,pnl:reward-cost,health:be>0?orders/be:0,gap:orders-be};
   }
   // свежий месяц БЕЗ факта → модель: полный мес. опекс, доход = гарантия/комиссия
   const cost=cm, commRev=orders*S.chk*d.comm*30*S.fx;
-  const reward=S.scen==='guar'?Math.max(d.guarFull,commRev):commRev;
+  const reward=gOn?Math.max(d.guarFull,commRev):commRev;
   return {orders,margin:S.chk*d.comm,be,rev,commRev,cost,reward,pnl:reward-cost,health:be>0?orders/be:0,gap:orders-be};
 }
 /* ---------- KPI-блок «Финмодель» (по модели, реагирует на ползунки) ---------- */
@@ -1276,20 +1296,20 @@ function commGrowthMonthly(){   // ПОМЕСЯЧНЫЙ темп роста ко
   if(!ratios.length) return null;
   const last=ratios.slice(-3); let p=1; last.forEach(r=>p*=r); return Math.pow(p,1/last.length);
 }
-function fcTimeline(netNow, netBE, gc, beW, guarW, guarWlast, beLabel, guarLabel){
-  // кривая роста комиссии до безубытка + полоса гарантии. Без заливок/колец/хвоста — чисто, но с визуалом роста.
-  const W=720, H=180, padL=18, padR=18;
+function fcTimeline(netNow, netBE, gc, beW, guarW, guarWlast, beLabel, guarLabel, over){
+  // кривая роста комиссии до безубытка + полоса гарантии (over - гарантия закончилась, полосы нет). Без заливок/колец/хвоста — чисто, но с визуалом роста.
+  const W=720, H=over?152:180, padL=18, padR=18;
   const plotW=W-padL-padR, gl='font-family:Spline Sans Mono,monospace';
   const spanW=Math.max(Math.ceil(guarWlast)+2, Math.ceil(beW)+3, 1);
   const X=w=>padL+(Math.max(0,Math.min(w,spanW))/spanW)*plotW;
-  const yTop=24, yBot=120, barY=140, barH=14, axisY=168;
+  const yTop=24, yBot=120, barY=over?126:140, barH=14, axisY=over?140:168;
   const kEnd=Math.min(Math.ceil(beW)+2, spanW);
   const vMax=netNow*Math.pow(gc,kEnd+1)||netBE*1.5;
   const Y=v=>Math.max(yTop,Math.min(yBot, yBot-(Math.min(v,vMax)/vMax)*(yBot-yTop)));
   const yBE=Y(netBE), xCross=X(beW), xGuar=X(guarW), xGuarLast=X(guarWlast);
   let pts=[]; for(let k=0;k<=kEnd;k+=0.5) pts.push([X(k),Y(netNow*Math.pow(gc,k))]);
   const smooth=p=>{ let d='M'+p[0][0].toFixed(1)+' '+p[0][1].toFixed(1); for(let i=1;i<p.length;i++){ const mx=(p[i-1][0]+p[i][0])/2,my=(p[i-1][1]+p[i][1])/2; d+=' Q'+p[i-1][0].toFixed(1)+' '+p[i-1][1].toFixed(1)+' '+mx.toFixed(1)+' '+my.toFixed(1);} return d+' L'+p[p.length-1][0].toFixed(1)+' '+p[p.length-1][1].toFixed(1); };
-  let s='<svg viewBox="0 0 '+W+' '+H+'" style="width:100%;height:auto;margin-top:12px;display:block" role="img" aria-label="Прогноз: рост комиссии до безубытка и срок гарантии Uzum">';
+  let s='<svg viewBox="0 0 '+W+' '+H+'" style="width:100%;height:auto;margin-top:12px;display:block" role="img" aria-label="Прогноз: рост комиссии до безубытка'+(over?'':' и срок гарантии Uzum')+'">';
   s+='<line x1="'+padL+'" y1="'+yBE.toFixed(1)+'" x2="'+(W-padR)+'" y2="'+yBE.toFixed(1)+'" stroke="var(--coral)" stroke-width="1.4" stroke-dasharray="6 4" opacity="0.55"/>';
   s+='<text x="'+(padL+2)+'" y="'+(yBE-7).toFixed(1)+'" style="fill:var(--coral);font-size:10.5px;'+gl+'">безубыток</text>';
   s+='<path d="'+smooth(pts)+'" fill="none" stroke="var(--violet)" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>';
@@ -1298,14 +1318,14 @@ function fcTimeline(netNow, netBE, gc, beW, guarW, guarWlast, beLabel, guarLabel
     s+='<line x1="'+xCross.toFixed(1)+'" y1="'+yBE.toFixed(1)+'" x2="'+xCross.toFixed(1)+'" y2="'+(barY-2).toFixed(1)+'" stroke="var(--mint)" stroke-width="1" stroke-dasharray="4 4" opacity="0.5"/>';
     s+='<circle cx="'+xCross.toFixed(1)+'" cy="'+yBE.toFixed(1)+'" r="6" fill="var(--mint)" stroke="#0a0c11" stroke-width="2"/>';
   }
-  s+='<rect x="'+X(0).toFixed(1)+'" y="'+barY+'" width="'+Math.max(0,xGuar-X(0)).toFixed(1)+'" height="'+barH+'" rx="6" fill="var(--amber)" fill-opacity="0.16" stroke="var(--amber)" stroke-opacity="0.5"/>';
-  if(xGuarLast>xGuar) s+='<rect x="'+xGuar.toFixed(1)+'" y="'+barY+'" width="'+(xGuarLast-xGuar).toFixed(1)+'" height="'+barH+'" rx="6" fill="var(--amber)" fill-opacity="0.07"/>';
-  s+='<text x="'+(padL+10)+'" y="'+(barY+10).toFixed(1)+'" style="fill:var(--amber);font-size:10px;'+gl+'">гарантия Uzum</text>';
+  if(!over) s+='<rect x="'+X(0).toFixed(1)+'" y="'+barY+'" width="'+Math.max(0,xGuar-X(0)).toFixed(1)+'" height="'+barH+'" rx="6" fill="var(--amber)" fill-opacity="0.16" stroke="var(--amber)" stroke-opacity="0.5"/>';
+  if(!over&&xGuarLast>xGuar) s+='<rect x="'+xGuar.toFixed(1)+'" y="'+barY+'" width="'+(xGuarLast-xGuar).toFixed(1)+'" height="'+barH+'" rx="6" fill="var(--amber)" fill-opacity="0.07"/>';
+  if(!over) s+='<text x="'+(padL+10)+'" y="'+(barY+10).toFixed(1)+'" style="fill:var(--amber);font-size:10px;'+gl+'">гарантия Uzum</text>';
   const clX=x=>Math.max(padL+16,Math.min(W-padR-16,x));
   const bx=clX(xCross), gx=clX(xGuar), drop=(Math.abs(bx-gx)<70);
   s+='<text x="'+padL+'" y="'+axisY+'" style="fill:var(--faint);font-size:10px;'+gl+'">сейчас</text>';
   s+='<text x="'+bx.toFixed(1)+'" y="'+axisY+'" text-anchor="middle" style="fill:var(--mint);font-size:10px;font-weight:600;'+gl+'">'+beLabel+'</text>';
-  s+='<text x="'+gx.toFixed(1)+'" y="'+(drop?axisY+13:axisY)+'" text-anchor="middle" style="fill:var(--faint);font-size:10px;'+gl+'">'+guarLabel+'</text>';
+  if(!over) s+='<text x="'+gx.toFixed(1)+'" y="'+(drop?axisY+13:axisY)+'" text-anchor="middle" style="fill:var(--faint);font-size:10px;'+gl+'">'+guarLabel+'</text>';
   s+='</svg>';
   return s;
 }
@@ -1333,36 +1353,36 @@ function renderForecast(){
   if(sm){ let comm=0,cost=0; const mk=covMonthKey(sm), rr=rrReady(sm);
     DATA.forEach(d=>{ const raw=commOf(d.code,mk), c=rr?runRate(raw,sm):raw, k=costOf(d,mk), cov=k?c/k:0; comm+=c; cost+=k; perCov.push(cov); if(cov>=1) ready++; });
     covNow=cost?comm/cost:null; }
-  // гарантия: РЕАЛЬНЫЕ даты из бота (guarEnds), фолбэк — старт+6мес
+  // гарантия: последний день каждой точки (guarEndOf), действует включительно
   const now=Date.now(); let ends=[];
-  DATA.forEach(d=>{ const ge=(sm&&COMM.pvz[d.code]&&COMM.pvz[d.code].guarEnds)?new Date(COMM.pvz[d.code].guarEnds+'T00:00:00'):(()=>{const e=new Date(d.start);e.setMonth(e.getMonth()+6);return e;})(); ends.push(ge.getTime()); });
+  DATA.forEach(d=>ends.push(new Date(guarEndOf(d)+'T00:00:00').getTime()));
   ends.sort((a,b)=>a-b);
-  const fut=ends.filter(t=>t>now);
-  const guarW=fut.length?(fut[0]-now)/6048e5:0, guarWlast=Math.max(0,(ends[ends.length-1]-now)/6048e5);
-  const guarHero=mlabel(fut.length?fut[0]:ends[ends.length-1]);
+  const fut=ends.filter(t=>t+864e5>now);
+  const guarW=fut.length?Math.max(0,(fut[0]-now)/6048e5):0, guarWlast=Math.max(0,(ends[ends.length-1]-now)/6048e5);
+  const guarHero=guarOver?+guarLast.slice(8)+' '+MON[+guarLast.slice(5,7)-1]+' '+guarLast.slice(0,4):mlabel(fut.length?fut[0]:ends[ends.length-1]);
   const reached=covNow!=null&&covNow>=1;
   let beW=null, beHero='—';
   if(reached){ beHero='<span class="pos">сейчас</span>'; }
   else if(covNow!=null&&gc!=null&&gc>1){ beW=Math.log(1/covNow)/Math.log(gc); beHero=mlabel(now+beW*6048e5); }
   const marginW=(beW!=null&&isFinite(guarW))?Math.max(0,Math.round(guarW)-Math.ceil(beW)):null;
   let chart;
-  if(beW!=null) chart=fcTimeline(covNow,1,gc,beW,guarW,guarWlast,beHero,guarHero);
+  if(beW!=null) chart=fcTimeline(covNow,1,gc,beW,guarW,guarWlast,beHero,guarHero,guarOver);
   else if(reached) chart='<div class="hint" style="margin:14px 0 4px"><span class="pos">Комиссия уже покрывает затраты сети.</span></div>';
   else chart='<div class="hint" style="margin:14px 0 4px">Пока недостаточно роста за последние недели, чтобы оценить срок'+(covNow!=null?' (нужно ×'+(1/covNow).toFixed(1)+' к текущей комиссии)':'')+'.</div>';
   const states=perCov.slice().sort((a,b)=>b-a).map(c=>c>=1);
   let pips=''; states.forEach(on=>{ pips+='<span style="width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:var(--'+(on?'mint':'amber')+');opacity:'+(on?'1':'.55')+'"></span>'; });
   el.innerHTML=
-    '<div class="hint" style="margin-bottom:16px">Когда сеть выйдет на самоокупаемость — и насколько её страхует гарантия Uzum.</div>'
+    '<div class="hint" style="margin-bottom:16px">'+(guarOver?'Когда сеть выйдет на самоокупаемость. Гарантия Uzum закончилась, сеть живёт на своей комиссии.':'Когда сеть выйдет на самоокупаемость — и насколько её страхует гарантия Uzum.')+'</div>'
     +'<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">'
     +'<div><div class="disp" style="font-size:clamp(17px,3.4vw,25px);font-weight:800;color:var(--mint);line-height:1.05">'+beHero+'</div><div class="hint" style="color:var(--dim)">выход на самоокупаемость</div></div>'
-    +'<div style="text-align:right"><div class="disp" style="font-size:clamp(17px,3.4vw,25px);font-weight:800;color:var(--amber);line-height:1.05">'+guarHero+'</div><div class="hint" style="color:var(--dim)">истекает гарантия</div></div>'
+    +'<div style="text-align:right"><div class="disp" style="font-size:clamp(17px,3.4vw,25px);font-weight:800;color:var(--amber);line-height:1.05">'+guarHero+'</div><div class="hint" style="color:var(--dim)">'+(guarOver?'гарантия закончилась':'истекает гарантия')+'</div></div>'
     +'</div>'
     +chart
     +(beW!=null&&growthPct!=null?'<div class="hint" style="margin-top:6px">При темпе комиссии с поправкой на активный сезон ≈+'+growthPct+'%/мес. Иллюстративно.</div>':'')
     +'<div style="border-top:1px solid var(--line);margin-top:16px;padding-top:14px">'
     +'<div style="display:flex;justify-content:space-between;align-items:baseline;font-size:13px;color:var(--dim);margin-bottom:9px"><span>Уже зарабатывают на комиссии больше затрат</span><span class="mono" style="color:'+(ready>0?'var(--mint)':'var(--coral)')+'">'+ready+' / '+DATA.length+'</span></div>'
     +'<div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:11px">'+pips+'</div>'
-    +'<div class="hint">'+(ready>0?ready+' из '+DATA.length+' точек зарабатывают на комиссии больше затрат уже сейчас; остальных держит гарантия, пока они набирают объём.':'Сейчас все '+DATA.length+' точек держит гарантия, пока сеть набирает заказы.')+'</div>'
+    +'<div class="hint">'+(ready>0?ready+' из '+DATA.length+' точек зарабатывают на комиссии больше затрат уже сейчас; '+(guarOver?'остальные пока не покрывают свои затраты.':'остальных держит гарантия, пока они набирают объём.'):guarOver?'Пока ни одна точка не покрывает затраты своей комиссией.':'Сейчас все '+DATA.length+' точек держит гарантия, пока сеть набирает заказы.')+'</div>'
     +'</div>';
 }
 /* ---------- deep-linking: вид/период/валюта/сегмент в URL ---------- */
@@ -1387,7 +1407,7 @@ function syncURL(){ try{
   if(S.seg&&S.seg!=='all') p.set('seg',S.seg);
   if(S.boost != null && S.boost !== 1) p.set('boost', S.boost.toFixed(1));
   if(S.flat != null) p.set('flat', S.flat);
-  if(S.scen && S.scen !== 'guar') p.set('scen', S.scen);
+  if(S.scen && S.scen !== SCEN_DEF) p.set('scen', S.scen);
   const qs=p.toString();
   history.replaceState(null,'',qs?('?'+qs):location.pathname);
 }catch(e){} }
@@ -1409,12 +1429,11 @@ const bind=(id,key,disp)=>{const e=document.getElementById(id);e.oninput=()=>{S[
   key==='boost'?'×'+S.boost.toFixed(1):key==='fx'?fmt(S.fx):key==='chk'?'$'+S.chk:'$'+S.uk;renderAll();};};
 bind('boost','boost','boostV');bind('fx','fx','fxV');bind('chk','chk','chkV');bind('uk','uk','ukV');
 document.getElementById('uk').value=DEFAULTS.uk;document.getElementById('ukV').textContent='$'+DEFAULTS.uk;   // исходное положение - УК текущего месяца
-document.querySelectorAll('#scen button').forEach(b=>b.onclick=()=>{
-  document.querySelectorAll('#scen button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
-  S.scen=b.dataset.s;
+const scenUI=()=>{   // тумблер, тег и подпись по S.scen
+  document.querySelectorAll('#scen button').forEach(x=>x.classList.toggle('on',x.dataset.s===S.scen));
   document.getElementById('scenTag').textContent='Сценарий: '+(S.scen==='guar'?'на гарантии':'после гарантии');
-  document.getElementById('scenHint').textContent=S.scen==='guar'?'Доход = max(гарантия; комиссия×оборот). Действует 6 мес от старта.':'Гарантия закончилась — доход только комиссия×оборот.';
-  renderAll();});
+  document.getElementById('scenHint').textContent=S.scen==='guar'?'Доход = max(гарантия; комиссия×оборот). '+(guarOver?'Гарантия действовала до ':'Гарантия действует до ')+ruDay(guarLast)+'.':'Гарантия закончилась — доход только комиссия×оборот.'; };
+document.querySelectorAll('#scen button').forEach(b=>b.onclick=()=>{ S.scen=b.dataset.s; scenUI(); renderAll();});
 document.querySelectorAll('#pills .pill').forEach(p=>p.onclick=()=>{
   document.querySelectorAll('#pills .pill').forEach(x=>x.classList.remove('on'));p.classList.add('on');
   S.seg=p.dataset.s;renderAll();});
@@ -1496,6 +1515,7 @@ document.getElementById('beBtn').onclick=()=>{
 parseURL();
 document.querySelectorAll('#pills .pill').forEach(x=>x.classList.toggle('on',x.dataset.s===S.seg));
 document.querySelectorAll('#curTog button').forEach(x=>x.classList.toggle('on',x.dataset.c===S.cur));
+scenUI(); if(guarOver) document.getElementById('pnlGuar').textContent='модель без гарантии';
 renderAll();
 setView(S.view);
 
@@ -1525,20 +1545,18 @@ document.getElementById('t150Btn').onclick=()=>{
   toast('Сценарий: <b style="color:var(--violet)">150 заказов/день</b> на каждом ПВЗ (после гарантии). P&L сети при выходе на зрелость.');
 };
 
-/* ---------- сброс к текущему результату (W3, на гарантии) ---------- */
+/* ---------- сброс к текущему результату ---------- */
 document.getElementById('resetBtn').onclick=()=>{
-  S.fx=DEFAULTS.fx;S.chk=DEFAULTS.chk;S.uk=DEFAULTS.uk;S.boost=1;S.flat=null;S.scen='guar';S.seg='all';S.metric='be';
+  S.fx=DEFAULTS.fx;S.chk=DEFAULTS.chk;S.uk=DEFAULTS.uk;S.boost=1;S.flat=null;S.scen=SCEN_DEF;S.seg='all';S.metric='be';
   const sl=document.getElementById('boost');sl.max='6';sl.value=1;document.getElementById('boostV').textContent='×1.0';
   document.getElementById('fx').value=DEFAULTS.fx;document.getElementById('fxV').textContent=fmt(DEFAULTS.fx);
   document.getElementById('chk').value=DEFAULTS.chk;document.getElementById('chkV').textContent='$'+DEFAULTS.chk;
   document.getElementById('uk').value=DEFAULTS.uk;document.getElementById('ukV').textContent='$'+DEFAULTS.uk;
-  document.querySelectorAll('#scen button').forEach(x=>x.classList.toggle('on',x.dataset.s==='guar'));
-  document.getElementById('scenTag').textContent='Сценарий: на гарантии';
-  document.getElementById('scenHint').textContent='Доход = max(гарантия; комиссия×оборот). Действует 6 мес от старта.';
+  scenUI();
   document.querySelectorAll('#pills .pill').forEach(x=>x.classList.toggle('on',x.dataset.s==='all'));
   document.querySelectorAll('#tabs .tab').forEach(x=>x.classList.toggle('on',x.dataset.m==='be'));
   renderAll();
-  toast('Сброшено к текущему результату — неделя 3, на гарантии');
+  toast('Сброшено к текущему результату — '+((simBaseMonth()||{}).label||'')+', '+(S.scen==='guar'?'на гарантии':'без гарантии'));
 };
 
 /* ---------- загрузка файла (админ) ---------- */

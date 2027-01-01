@@ -171,6 +171,61 @@ test('compute respects S.chk and S.fx', () => {
   S.chk = DEFAULTS.chk; // reset
 });
 
+// ---- Гарантия Uzum по датам. Код берется прямо из index.html, а не копируется сюда: тест проверяет то, что реально на сайте ----
+const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8').replace(/\r\n/g, '\n');
+const cut = (from, to) => {
+  const a = html.indexOf(from), b = a < 0 ? -1 : html.indexOf(to, a);
+  if (b < 0) throw new Error('index.html: нет фрагмента «' + from + '»');
+  return html.slice(a, b);
+};
+const guarOf = ({ GUAR, COMM, weeks = [], days = [], closed = {} }) => new Function(
+  'GUAR', 'COMM', 'WK', 'wkYear', 'wdays', 'monthDaysOf', 'daysInMonthKey',
+  cut('const GUAR_EXT=', 'const guarLast=') + cut('const guarShare=', 'const noGuar=') + 'return {guarEndOf,guarShare};'
+)(GUAR, COMM, { weeks }, () => 2026, i => days[i], m => closed[m.key] || 0, daysInMonthKey);
+
+const A = { code: 'A', start: '2026-04-23' };   // продлена до 31.12.2026
+const B = { code: 'B', start: '2026-05-01' };   // продление на нее не распространяется
+const G31 = { until: '2026-12-31', except: ['B'] };
+const BOT = { pvz: { A: { guarEnds: '2026-10-23' }, B: { guarEnds: '2026-11-01' } } };
+const near = (a, b, msg) => { if (Math.abs(a - b) > 1e-9) throw new Error(`${msg}: ожидала ${b}, получила ${a}`); };
+
+test('гарантия: декабрь покрыт у продленной точки, у исключенной нет, в январе ни у кого', () => {
+  const { guarEndOf, guarShare } = guarOf({ GUAR: G31, COMM: BOT });
+  assertEqual(guarEndOf(A), '2026-12-31'); assertEqual(guarEndOf(B), '2026-11-01');
+  near(guarShare(A, '2026-12'), 1, 'A декабрь'); near(guarShare(B, '2026-12'), 0, 'B декабрь');
+  near(guarShare(A, '2027-01'), 0, 'A январь'); near(guarShare(B, '2027-01'), 0, 'B январь');
+  near(guarShare(B, '2026-11'), 1 / 30, 'B ноябрь: покрыт один день');
+});
+
+test('гарантия: неделя на стыке года делится по дням', () => {
+  const weeks = ['28.12–03.01'];
+  near(guarOf({ GUAR: G31, COMM: BOT, weeks, days: [4] }).guarShare(A, 0), 1, 'закрыто 4 дня, все декабрьские');
+  near(guarOf({ GUAR: G31, COMM: BOT, weeks, days: [7] }).guarShare(A, 0), 4 / 7, 'закрыто 7 дней, 4 из них декабрьские');
+});
+
+test('гарантия: более поздний срок из бота учитывается сам, без бота срок = старт + 6 месяцев', () => {
+  const later = { pvz: { A: { guarEnds: '2027-02-28' } } };
+  near(guarOf({ GUAR: G31, COMM: later }).guarShare(A, '2027-01'), 1, 'A январь при сроке до 28.02.2027');
+  assertEqual(guarOf({ GUAR: null, COMM: null }).guarEndOf(A), '2026-10-23');
+});
+
+test('гарантия: под ней доход не ниже гарантии, после нее только комиссия', () => {
+  const calc = new Function('S', 'costAt', 'ovMonthKey', 'cpoOf', 'monLen',
+    cut('function compute(d, ordersOverride, guar){', '/* ---- факт из отчётов') + 'return compute;'
+  )({ chk: 14, fx: 12000 }, () => 800, () => '2027-01', () => 2, () => 30);
+  const d = { comm: 0.05, guarFull: 1000, runRate: 10 };   // комиссия 10 x 2 x 30 = 600, затраты 800
+  near(calc(d, 10, 1).pnl, 200, 'под гарантией'); near(calc(d, 10, 0).pnl, -200, 'без гарантии');
+  near(calc(d, 10, 4 / 7).reward, 1000 * 4 / 7 + 600 * 3 / 7, 'смешанный период');
+});
+
+test('GUAR в data.json корректен и доходит до страницы через server.js', () => {
+  const g = raw.GUAR;
+  if (!g || !/^\d{4}-\d{2}-\d{2}$/.test(g.until) || isNaN(Date.parse(g.until))) throw new Error('GUAR.until должен быть датой ГГГГ-ММ-ДД');
+  (g.except || []).forEach(c => { if (!DATA.some(d => d.code === c)) throw new Error('GUAR.except: нет такой точки ' + c); });
+  const srv = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  ['COMM', 'MON', 'SUMMARY', 'EXTRA', 'COSTS', 'GUAR'].forEach(k => { if (!srv.includes(k + '=__D.' + k)) throw new Error('server.js не отдает ' + k); });
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 console.log('All tests passed!');
